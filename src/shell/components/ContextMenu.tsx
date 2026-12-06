@@ -22,10 +22,10 @@ interface MenuState {
 }
 
 const WALLPAPERS = [
-  `${import.meta.env.BASE_URL}/wallpapers/grid.svg`,
-  `${import.meta.env.BASE_URL}/wallpapers/arch.svg`,
-  `${import.meta.env.BASE_URL}/wallpapers/aurora.svg`,
-  `${import.meta.env.BASE_URL}/wallpapers/dots.svg`,
+  `${import.meta.env.BASE_URL.endsWith('/') ? import.meta.env.BASE_URL.slice(0, -1) : import.meta.env.BASE_URL}/wallpapers/grid.svg`,
+  `${import.meta.env.BASE_URL.endsWith('/') ? import.meta.env.BASE_URL.slice(0, -1) : import.meta.env.BASE_URL}/wallpapers/arch.svg`,
+  `${import.meta.env.BASE_URL.endsWith('/') ? import.meta.env.BASE_URL.slice(0, -1) : import.meta.env.BASE_URL}/wallpapers/aurora.svg`,
+  `${import.meta.env.BASE_URL.endsWith('/') ? import.meta.env.BASE_URL.slice(0, -1) : import.meta.env.BASE_URL}/wallpapers/dots.svg`,
 ];
 
 const ITEMS: Array<{

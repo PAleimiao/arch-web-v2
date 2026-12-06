@@ -12,4 +12,9 @@
     "directory": "dist-cf",
     "binding": "ASSETS",
   },
+  // GitHub Pages 静态站会跨站调用这个域上的 /api/*，必须把 Worker 绑定过去。
+  // 如果你的 CF 账号里没有这个 zone，删掉这段并用 PUBLIC_ARCH_WEB_API_ORIGIN 指向实际 Worker 域。
+  "routes": [
+    { "pattern": "web.cxl--package.top/*", "zone_name": "cxl--package.top" }
+  ],
 }

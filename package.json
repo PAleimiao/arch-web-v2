@@ -8,6 +8,7 @@
     "dev": "astro dev",
     "build": "astro build",
     "build:cf": "astro build --config astro.config.cf.mjs",
+    "deploy:worker": "npm run build:cf && wrangler deploy",
     "preview": "astro preview",
     "check": "astro check",
     "create-app": "node scripts/create-app.mjs"

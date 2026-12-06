@@ -25,6 +25,7 @@ interface Props {
 
 export default function DesktopLyricsLayer({ style, onOpenPlayer }: Props) {
   const s = useDesktopLyricsStore();
+  const rootRef = useRef<HTMLDivElement>(null);
   const dragRef = useRef<{ ox: number; oy: number; x: number; y: number } | null>(null);
 
   // 首次开启且未记录位置时，放到底部中央偏上（桌面歌词惯例位置）
@@ -40,10 +41,15 @@ export default function DesktopLyricsLayer({ style, onOpenPlayer }: Props) {
 
   if (!s.enabled) return null;
 
-  const clamp = (x: number, y: number) => ({
-    x: Math.max(8, Math.min(x, window.innerWidth - 160)),
-    y: Math.max(8, Math.min(y, window.innerHeight - 80)),
-  });
+  const clamp = (x: number, y: number) => {
+    // 用实际渲染尺寸做边界：之前按 160×80 估算，宽屏下歌词会被拖出可视区域。
+    const w = rootRef.current?.offsetWidth ?? Math.min(560, Math.round(window.innerWidth * 0.6));
+    const h = rootRef.current?.offsetHeight ?? 80;
+    return {
+      x: Math.max(8, Math.min(x, Math.max(8, window.innerWidth - w - 8))),
+      y: Math.max(8, Math.min(y, Math.max(8, window.innerHeight - h - 8))),
+    };
+  };
   const pos = clamp(s.x ?? 120, s.y ?? Math.round(window.innerHeight * 0.72));
 
   const onPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -61,16 +67,21 @@ export default function DesktopLyricsLayer({ style, onOpenPlayer }: Props) {
     d.x = next.x;
     d.y = next.y;
   };
-  const onPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+  const endDrag = (e: React.PointerEvent<HTMLDivElement>, commit: boolean) => {
     const d = dragRef.current;
     if (!d) return;
-    e.currentTarget.releasePointerCapture(e.pointerId);
-    useDesktopLyricsStore.getState().setPosition(d.x, d.y);
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+    if (commit) useDesktopLyricsStore.getState().setPosition(d.x, d.y);
     dragRef.current = null;
   };
+  const onPointerUp = (e: React.PointerEvent<HTMLDivElement>) => endDrag(e, true);
+  const onPointerCancel = (e: React.PointerEvent<HTMLDivElement>) => endDrag(e, false);
 
   return createPortal(
     <div
+      ref={rootRef}
       className="fixed select-none"
       style={{
         left: pos.x,
@@ -90,6 +101,7 @@ export default function DesktopLyricsLayer({ style, onOpenPlayer }: Props) {
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
       onPointerUp={onPointerUp}
+      onPointerCancel={onPointerCancel}
       title="拖动移动桌面歌词"
     >
       {/* 悬浮工具：回播放页 / 关闭 */}

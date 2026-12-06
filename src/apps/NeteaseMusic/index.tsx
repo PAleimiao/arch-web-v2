@@ -14,7 +14,7 @@
  * ========================================================================== */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { CSSProperties, MouseEvent, ReactNode } from 'react';
+import type { CSSProperties, KeyboardEvent as ReactKeyboardEvent, MouseEvent, ReactNode } from 'react';
 import {
   AlertCircle,
   ArrowLeft,
@@ -441,13 +441,45 @@ async function fetchJson<T>(url: string, timeout = 20_000): Promise<T> {
   }
 }
 
+/*
+ * Worker API 地址。Cloudflare Pages / wrangler dev 同源时留空；
+ * GitHub Pages 静态站没有 Worker，自动回退到已部署的 CF 域。
+ * 也可用 PUBLIC_ARCH_WEB_API_ORIGIN 显式覆盖。
+ */
+const API_ORIGIN = (() => {
+  const env = (import.meta as ImportMeta & { env?: Record<string, string | undefined> }).env;
+  const configured = String(env?.PUBLIC_ARCH_WEB_API_ORIGIN ?? '').trim().replace(/\/+$/, '');
+  if (configured) return configured;
+  if (typeof window === 'undefined') return '';
+  const isStaticPages =
+    window.location.hostname.endsWith('.github.io') ||
+    window.location.pathname.startsWith('/arch-web-v2/');
+  return isStaticPages ? 'https://web.cxl--package.top' : '';
+})();
+/** 跨站调用 Worker 时需要带 cookie jar 的 ncm_sid；同源则保持 same-origin */
+const API_CREDENTIALS: RequestCredentials = API_ORIGIN ? 'include' : 'same-origin';
+
+/** Worker API 统一超时包装：任何接口卡死都要尽快给中文提示，而不是一直转圈 */
+async function apiFetch(url: string, init: RequestInit = {}, timeout = 15_000): Promise<Response> {
+  const ctl = new AbortController();
+  let timedOut = false;
+  const timer = window.setTimeout(() => { timedOut = true; ctl.abort(); }, timeout);
+  try {
+    return await fetch(url, { credentials: API_CREDENTIALS, ...init, signal: ctl.signal });
+  } catch (e) {
+    if (timedOut) throw new Error('网易云 API 响应超时，请稍后重试或换个网络');
+    throw e;
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
 /* ---- 歌曲评论：走自己的 Worker 代理，绕开官方接口的 CORS ---- */
-const COMMENT_ENDPOINT = '/api/netease/comment';
+const COMMENT_ENDPOINT = `${API_ORIGIN}/api/netease/comment`;
 
 async function fetchSongComments(id: string, offset = 0, limit = 20): Promise<CommentPayload> {
-  const r = await fetch(
+  const r = await apiFetch(
     `${COMMENT_ENDPOINT}?id=${encodeURIComponent(id)}&limit=${limit}&offset=${offset}`,
-    { credentials: 'omit' },
   );
   if (!r.ok) {
     let msg = `HTTP ${r.status}`;
@@ -465,21 +497,25 @@ async function fetchSongComments(id: string, offset = 0, limit = 20): Promise<Co
   return (await r.json()) as CommentPayload;
 }
 
-/** 官方头像常写成 http://，https 页面下会被混合内容拦截 */
+/**
+ * 图片地址归一化。
+ * - 官方数据常写成 http://，https 页面下会被混合内容拦截
+ * - 更坑的是 al.pic 只给纯数字 ID（如 109951170483250000），
+ *   直接塞进 src 会被当成相对路径请求成 /109951... → 404 裂图
+ */
 function safeAvatar(url?: string): string {
-  return url ? url.replace(/^http:\/\//, 'https://') : '';
+  const u = String(url ?? '').trim();
+  if (!u || /^\d+$/.test(u)) return '';
+  return u.replace(/^http:\/\//, 'https://');
 }
 
 /* ---- 官方扫码登录接口（同源 Worker，凭证由服务端保管） ---- */
-const LOGIN_ENDPOINT = '/api/netease/login';
+const LOGIN_ENDPOINT = `${API_ORIGIN}/api/netease/login`;
 
 type NcmResult<T> = T & { error?: string };
 
 async function ncmApi<T>(path: string, init?: RequestInit): Promise<T> {
-  const r = await fetch(`${LOGIN_ENDPOINT}${path}`, {
-    credentials: 'same-origin',
-    ...init,
-  });
+  const r = await apiFetch(`${LOGIN_ENDPOINT}${path}`, init);
   const data = (await r.json().catch(() => ({}))) as NcmResult<T>;
   if (!r.ok || data.error) throw new Error(data.error || `HTTP ${r.status}`);
   return data;
@@ -500,7 +536,7 @@ function makeQrDataUrl(text: string): string {
 
 /* ---- 官方 weapi 通用读取网关（白名单在 Worker 侧） ---- */
 
-const WEAPI_ENDPOINT = '/api/netease/weapi';
+const WEAPI_ENDPOINT = `${API_ORIGIN}/api/netease/weapi`;
 
 /**
  * 走 Worker 转发读取官方接口。
@@ -511,14 +547,18 @@ async function ncmWeapi(
   payload: Record<string, unknown> = {},
   auth = false,
 ): Promise<WeapiRaw> {
-  const r = await fetch(WEAPI_ENDPOINT, {
+  const r = await apiFetch(WEAPI_ENDPOINT, {
     method: 'POST',
-    credentials: 'same-origin',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ path, payload, auth }),
   });
   const data = (await r.json().catch(() => ({}))) as WeapiRaw & { error?: string };
   if (!r.ok || data.error) throw new Error(data.error || `HTTP ${r.status}`);
+  // 兼容旧版 Worker：业务错误码可能包在 HTTP 200 里返回，前端也要拦住
+  const code = Number(data.code);
+  if (Number.isFinite(code) && code !== 200) {
+    throw new Error(String(data.message ?? data.msg ?? `官方接口返回 code ${code}`));
+  }
   return data;
 }
 
@@ -526,7 +566,8 @@ async function ncmWeapi(
 function mapOfficialSong(s: WeapiRaw): Track {
   const album = (s.album ?? s.al ?? {}) as WeapiRaw;
   const artists = (s.artists ?? s.ar ?? []) as WeapiRaw[];
-  const pic = safeAvatar(String(album.pic ?? album.picUrl ?? ''));
+  // pic 是纯数字 ID，picUrl 才是完整 CDN 地址；优先 picUrl，避免 404 裂图
+  const pic = safeAvatar(String(album.picUrl ?? album.pic ?? ''));
   return {
     id: String(s.id ?? ''),
     name: String(s.name ?? '未知歌曲'),
@@ -583,7 +624,7 @@ function mapSearchItems(kind: SearchTab, result: WeapiRaw): SearchItem[] {
       return {
         id: String(s.id ?? ''),
         name: String(s.name ?? ''),
-        pic: safe(al.pic ?? al.picUrl),
+        pic: safe(al.picUrl ?? al.pic),
         sub: ar.map((a) => String(a.name ?? '')).join(' / ') || '未知艺人',
         extra: String(al.name ?? ''),
       };
@@ -633,7 +674,7 @@ async function gdPlaylist(cfg: Config, id: string): Promise<PlaylistData> {
   return {
     id,
     name: p.name ?? `歌单 #${id}`,
-    cover: p.coverImgUrl ?? '',
+    cover: safeAvatar(p.coverImgUrl ?? ''),
     desc: p.description ?? '',
     tracks: (p.tracks ?? []).map(mapSong),
   };
@@ -696,7 +737,7 @@ async function ncmPlaylist(cfg: Config, id: string): Promise<PlaylistData> {
   return {
     id,
     name: p.name ?? `歌单 #${id}`,
-    cover: p.coverImgUrl ?? '',
+    cover: safeAvatar(p.coverImgUrl ?? ''),
     desc: p.description ?? '',
     tracks: (p.tracks ?? []).map(mapSong),
   };
@@ -1505,6 +1546,11 @@ export default function NeteaseMusic({ context }: AppProps) {
   useEffect(() => {
     clientCfgRef.current = config;
   }, [config]);
+  // 请求失败自动 fallback 会改写 config，输入框要跟着真实生效的网关走，
+  // 否则界面显示旧地址、实际却已经在用新地址，用户改配置时会被误导。
+  useEffect(() => {
+    setGatewayInput(config.gateway);
+  }, [config.gateway]);
 
   /* ---- 播放器样式 / 播放设置（独立持久化） ---- */
   const [playerStyle, setPlayerStyle] = useState<PlayerStyle>(loadPlayerStyle);
@@ -1634,6 +1680,8 @@ export default function NeteaseMusic({ context }: AppProps) {
   const [muted, setMuted] = useState(false);
   const [repeatMode, setRepeatMode] = useState<RepeatMode>('list');
   const [liked, setLiked] = useState<Set<string>>(new Set());
+  /** 歌单收藏是纯本地展示态，绝不能和歌曲红心共用一个 Set（ID 会互相串台） */
+  const [playlistLiked, setPlaylistLiked] = useState<Set<string>>(new Set());
   const [showPlayer, setShowPlayer] = useState(false);
   const [lyrics, setLyrics] = useState<LyricLine[]>([]);
   const [activeLyricIdx, setActiveLyricIdx] = useState(-1);
@@ -1641,6 +1689,9 @@ export default function NeteaseMusic({ context }: AppProps) {
 
   /* 异步取播放链接时用户可能又点了别的歌，用令牌丢掉过期结果 */
   const playTokenRef = useRef(0);
+  /** 歌单/搜索请求令牌：慢请求返回时用户可能早已切换页面，必须丢弃过期结果 */
+  const loadTokenRef = useRef(0);
+  const searchTokenRef = useRef(0);
   const mountedRef = useRef(true);
   /** 切歌时 a.load() 会触发 pause 事件，用这个标志忽略掉，避免污染 playing 状态 */
   const switchingRef = useRef(false);
@@ -1662,13 +1713,15 @@ export default function NeteaseMusic({ context }: AppProps) {
   /* ---------------------- 加载歌单 / 搜索 ---------------------- */
   const loadPlaylist = useCallback(
     async (id: string, keepView = false, override?: Config) => {
+      const token = ++loadTokenRef.current;
+      const stale = () => !mountedRef.current || token !== loadTokenRef.current;
       setLoading(true);
       setError(null);
       try {
         const { value, cfg } = await withFallback(override ?? config, (c) =>
           new MusicClient(c).playlist(id),
         );
-        if (!mountedRef.current) return;
+        if (stale()) return;
         setConfig(cfg);
         setPlaylist(value);
         setActiveTracks(value.tracks);
@@ -1688,7 +1741,7 @@ export default function NeteaseMusic({ context }: AppProps) {
           const { value, cfg } = await withFallback(override ?? config, (c) =>
             new MusicClient(c).playlist(id),
           );
-          if (!mountedRef.current) return;
+          if (stale()) return;
           setConfig(cfg);
           setPlaylist(value);
           setActiveTracks(value.tracks);
@@ -1700,10 +1753,10 @@ export default function NeteaseMusic({ context }: AppProps) {
           if (!keepView) { setView('playlist'); setShowPlayer(false); }
           if (value.tracks.length === 0) setError('这个歌单暂时没有可展示的歌曲。');
         } catch (e2) {
-          if (mountedRef.current) setError(`加载失败：${String((e2 as Error)?.message ?? e)}`);
+          if (!stale()) setError(`加载失败：${String((e2 as Error)?.message ?? e)}`);
         }
       } finally {
-        if (mountedRef.current) setLoading(false);
+        if (!stale()) setLoading(false);
       }
     },
     [config],
@@ -1720,6 +1773,8 @@ export default function NeteaseMusic({ context }: AppProps) {
   async function runSearch(kw: string, tab: SearchTab, onBeforeLoad?: () => void) {
     const trimmed = kw.trim();
     if (!trimmed) return;
+    const token = ++searchTokenRef.current;
+    const stale = () => !mountedRef.current || token !== searchTokenRef.current;
     setLoading(true);
     setError(null);
     onBeforeLoad?.();
@@ -1731,7 +1786,7 @@ export default function NeteaseMusic({ context }: AppProps) {
         total: true,
         limit: 30,
       });
-      if (!mountedRef.current) return;
+      if (stale()) return;
       const result = (data.result ?? {}) as WeapiRaw;
       setSearchItems(mapSearchItems(tab, result));
       setSearchCounts({
@@ -1757,11 +1812,11 @@ export default function NeteaseMusic({ context }: AppProps) {
         setError('没有搜到相关内容，换个关键词或分类试试。');
       }
     } catch (e) {
-      if (!mountedRef.current) return;
+      if (stale()) return;
       if (tab === '1') {
         try {
           const { value, cfg } = await withFallback(config, (c) => new MusicClient(c).search(trimmed));
-          if (!mountedRef.current) return;
+          if (stale()) return;
           setConfig(cfg);
           setResults(value);
           setActiveTracks(value);
@@ -1769,13 +1824,13 @@ export default function NeteaseMusic({ context }: AppProps) {
           setView('search');
           setError(null);
         } catch {
-          setError(`搜索失败：${String((e as Error)?.message ?? e)}`);
+          if (!stale()) setError(`搜索失败：${String((e as Error)?.message ?? e)}`);
         }
       } else {
         setError(`搜索失败：${String((e as Error)?.message ?? e)}`);
       }
     } finally {
-      if (mountedRef.current) setLoading(false);
+      if (!stale()) setLoading(false);
     }
   }
 
@@ -1899,7 +1954,10 @@ export default function NeteaseMusic({ context }: AppProps) {
     else if (b.targetType === 1000) {
       setActiveNav(`pl-${b.targetId}`);
       pushNav({ view: 'playlist', playlistId: b.targetId, playlistName: b.title });
-      void loadPlaylist(b.targetId);
+      // 和首页其它歌单入口保持一致：登录态走官方 weapi（拿得到真实顺序与 VIP 标记），
+      // 游客 / 官方失败才回退公共网关。之前无条件走公共网关会读到错歌单。
+      if (profile) void loadOfficialPlaylist(b.targetId, b.title, true);
+      else void loadPlaylist(b.targetId);
     } else {
       showToast('该活动请在网易云音乐 App 中查看');
     }
@@ -2107,6 +2165,8 @@ export default function NeteaseMusic({ context }: AppProps) {
         showToast('这是会员歌曲，你的会员已过期（当前仍可完整播放，数据来自公共网关）');
       }
       setPlayUrl(null);
+      // 新歌还没拿到可用链接前不要沿用上一首的播放态，否则失败时会「显示播放但没有声音」
+      setPlaying(false);
       setLoadingTrack(true);
       setLyrics([]);
       setActiveLyricIdx(-1);
@@ -2162,8 +2222,11 @@ export default function NeteaseMusic({ context }: AppProps) {
   const playNext = useCallback(() => {
     if (playQueue.length === 0) return;
     let i: number;
-    if (repeatMode === 'shuffle') i = Math.floor(Math.random() * playQueue.length);
-    else i = playIdx >= playQueue.length - 1 ? 0 : playIdx + 1;
+    if (repeatMode === 'shuffle') {
+      // 随机模式排除当前这首：之前可能原地重播，看起来像「随机没生效」。
+      const candidates = playQueue.map((_, idx) => idx).filter((idx) => idx !== playIdx);
+      i = candidates[Math.floor(Math.random() * candidates.length)] ?? 0;
+    } else i = playIdx >= playQueue.length - 1 ? 0 : playIdx + 1;
     void playAt(i, playQueue, true);
   }, [playQueue, playIdx, repeatMode, playAt]);
 
@@ -2179,6 +2242,8 @@ export default function NeteaseMusic({ context }: AppProps) {
     if (!a) return;
     if (playUrl && a.src !== playUrl) {
       switchingRef.current = true;
+      // 每首歌独立拥有重试次数，不能让上一首的失败额度拖累下一首
+      retryRef.current = 0;
       a.src = playUrl;
       a.load();
       if (playing) {
@@ -2254,14 +2319,24 @@ export default function NeteaseMusic({ context }: AppProps) {
         stalledTimerRef.current = null;
       }
     };
+    let releaseTimer: number | null = null;
+    let releaseStallSwitch: (() => void) | null = null;
     const onStalled = () => {
       clearStall();
       stalledTimerRef.current = window.setTimeout(() => {
         stalledTimerRef.current = null;
-        if (!mountedRef.current || !playing || !a.paused || !a.src) return;
+        // 卡住时 audio 可能处于 playing 状态但没有数据流入，不能靠 a.paused 判断；
+        // 只要用户仍是播放意图且未在切歌，就允许自愈重试。
+        if (!mountedRef.current || !playing || switchingRef.current || !a.src) return;
         if (retryRef.current >= 2) return;
         retryRef.current += 1;
-        // 重新拉取同一 URL 并尝试续播
+        // 重新拉取同一 URL 并尝试续播。这里也会触发内部 pause，必须屏蔽，
+        // 否则 onPause 把 playing 置 false，自愈反而变成「卡住后暂停」。
+        switchingRef.current = true;
+        const release = () => { switchingRef.current = false; };
+        releaseStallSwitch = release;
+        a.addEventListener('canplay', release, { once: true });
+        releaseTimer = window.setTimeout(release, 300);
         a.load();
         void a.play().catch(() => undefined);
       }, 8000);
@@ -2273,6 +2348,8 @@ export default function NeteaseMusic({ context }: AppProps) {
     a.addEventListener('playing', onReady);
     return () => {
       clearStall();
+      if (releaseTimer !== null) window.clearTimeout(releaseTimer);
+      if (releaseStallSwitch) a.removeEventListener('canplay', releaseStallSwitch);
       a.removeEventListener('stalled', onStalled);
       a.removeEventListener('waiting', onStalled);
       a.removeEventListener('canplay', onReady);
@@ -2317,9 +2394,17 @@ export default function NeteaseMusic({ context }: AppProps) {
   /* ---------------------- 快捷键 ---------------------- */
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      // 只有本应用窗口处于激活态才处理方向键，避免玩贪吃蛇等游戏时误切歌
+      // 只有本应用窗口处于激活态才处理快捷键，避免玩贪吃蛇等游戏时误暂停/切歌
       if (!isWindowActive(context.windowId)) return;
-      if (['INPUT', 'TEXTAREA'].includes((e.target as HTMLElement)?.tagName)) return;
+      const target = e.target as HTMLElement | null;
+      // 焦点在任何可交互控件上都不抢快捷键：
+      // 按钮/select 用空格和方向键是浏览器原生行为，role=button/slider 同理；
+      // 进度条自己处理左右键，不能让全局切歌覆盖。
+      if (
+        ['INPUT', 'TEXTAREA', 'SELECT', 'BUTTON'].includes(target?.tagName ?? '') ||
+        target?.isContentEditable ||
+        target?.closest?.('[role="button"], [role="slider"], [contenteditable="true"]')
+      ) return;
       if (e.code === 'Space') {
         e.preventDefault();
         setPlaying((p) => !p);
@@ -2379,7 +2464,7 @@ export default function NeteaseMusic({ context }: AppProps) {
 
   /** 歌单收藏（与单曲红心分开）：官方走 /playlist/subscribe，本轮未接真写，暂留本地态 */
   const togglePlaylistLike = (id: string) => {
-    setLiked((prev) => {
+    setPlaylistLiked((prev) => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
       else next.add(id);
@@ -2387,11 +2472,37 @@ export default function NeteaseMusic({ context }: AppProps) {
     });
   };
 
-  const seek = (e: MouseEvent<HTMLDivElement>) => {
+  /** 用 audio 的真实 duration 跳转：state 里的 duration 可能还停留在一首歌上 */
+  const seekTo = (ratio: number) => {
     const a = audioRef.current;
-    if (!a || !duration) return;
+    if (!a) return;
+    const d = Number.isFinite(a.duration) && a.duration > 0 ? a.duration : duration;
+    if (!d) return;
+    const t = Math.max(0, Math.min(1, ratio)) * d;
+    a.currentTime = t;
+    setPosition(t); // 立即反馈，不等 timeupdate
+  };
+  const seek = (e: MouseEvent<HTMLDivElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
-    a.currentTime = ((e.clientX - rect.left) / rect.width) * duration;
+    if (rect.width <= 0) return;
+    seekTo((e.clientX - rect.left) / rect.width);
+  };
+  /** 进度条键盘操作：左右键 ±5s（Shift ±10s），Home/End 跳首尾 */
+  const onSeekKey = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    const a = audioRef.current;
+    const d = Number.isFinite(a?.duration) && (a?.duration ?? 0) > 0 ? a!.duration : duration;
+    if (!d) return;
+    if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+      e.preventDefault();
+      const step = (e.shiftKey ? 10 : 5) / d;
+      seekTo((a?.currentTime ?? position) / d + (e.key === 'ArrowRight' ? step : -step));
+    } else if (e.key === 'Home') {
+      e.preventDefault();
+      seekTo(0);
+    } else if (e.key === 'End') {
+      e.preventDefault();
+      seekTo(1);
+    }
   };
 
   /* ---------------------- 官方扫码登录 ---------------------- */
@@ -2421,13 +2532,16 @@ export default function NeteaseMusic({ context }: AppProps) {
    * 迟到的列表就不能覆盖，否则会把用户刚取消的歌又加回来、显示错乱。
    */
   const likedTouchedRef = useRef(false);
+  /** 账号切换/登出时让旧请求失效，防止迟到响应覆盖新账号的红心 */
+  const likedLoadTokenRef = useRef(0);
   const loadLikedIds = useCallback(async () => {
+    const token = ++likedLoadTokenRef.current;
     try {
       const data = await ncmApi<{ ids?: string[] }>('/liked-ids');
-      if (likedTouchedRef.current) return;
+      if (likedTouchedRef.current || token !== likedLoadTokenRef.current) return;
       setLiked(new Set((data.ids ?? []).map(String)));
     } catch {
-      if (!likedTouchedRef.current) setLiked(new Set());
+      if (!likedTouchedRef.current && token === likedLoadTokenRef.current) setLiked(new Set());
     }
   }, []);
 
@@ -2482,6 +2596,7 @@ export default function NeteaseMusic({ context }: AppProps) {
     }
     setProfile(null);
     setUserPlaylists([]);
+    setPlaylistLiked(new Set());
     setQrDataUrl('');
     setQrKey('');
     setLoginPhase('idle');
@@ -2511,12 +2626,15 @@ export default function NeteaseMusic({ context }: AppProps) {
 
   /* 登录态变化时同步账号真实红心：登录拉真实列表，登出清空 */
   useEffect(() => {
+    // 账号态变化一律让上一轮的迟到请求失效
+    likedLoadTokenRef.current += 1;
     if (profile) {
       likedTouchedRef.current = false;
       void loadLikedIds();
     } else {
       likedTouchedRef.current = false;
       setLiked(new Set());
+      setPlaylistLiked(new Set());
     }
   }, [profile, loadLikedIds]);
 
@@ -2577,13 +2695,20 @@ export default function NeteaseMusic({ context }: AppProps) {
    */
   const loadOfficialPlaylist = useCallback(
     async (id: string, name?: string, allowPublicFallback = false) => {
+      // 回退给公共网关时，loading 交给 loadPlaylist 自己管；这里若在 finally 里
+      // 再清一次，会出现「公共网关还在请求，loading 已经关掉」的假完成态。
+      let fallbackStarted = false;
       setLoading(true);
       setError(null);
       try {
         const data = await fetchOfficialPlaylist(id);
         if (!mountedRef.current) return;
         if (!data || data.tracks.length === 0) {
-          if (allowPublicFallback) { setLoading(false); void loadPlaylist(id, false); return; }
+          if (allowPublicFallback) {
+            fallbackStarted = true;
+            void loadPlaylist(id, false);
+            return;
+          }
           setError('这张歌单没有可展示的歌曲，或当前登录态无权访问。');
           setPlaylist({ id, name: name ?? `歌单 #${id}`, cover: '', desc: '', tracks: [] });
           return;
@@ -2601,10 +2726,14 @@ export default function NeteaseMusic({ context }: AppProps) {
         if (!mountedRef.current) return;
         // 仅公开歌单（搜索 / 分类 / 每日推荐）允许回退公共网关；
         // 自建 / 收藏歌单绝不回退，避免串台。
-        if (allowPublicFallback) { void loadPlaylist(id, false); return; }
+        if (allowPublicFallback) {
+          fallbackStarted = true;
+          void loadPlaylist(id, false);
+          return;
+        }
         setError(`读取「${name ?? '这张歌单'}」失败：${String((e as Error)?.message ?? e)}`);
       } finally {
-        if (mountedRef.current) setLoading(false);
+        if (mountedRef.current && !fallbackStarted) setLoading(false);
       }
     },
     [loadPlaylist],
@@ -3064,8 +3193,12 @@ export default function NeteaseMusic({ context }: AppProps) {
           setPlaying(false);
         }}
         onError={() => {
+          if (!mountedRef.current || !playUrl) return;
           setError('播放失败：链接失效 / 浏览器拒绝解码 / 歌曲下架。');
           setPlaying(false);
+          setLoadingTrack(false);
+          // 清掉失效链接：否则重播同一首歌时 playUrl 没变，切歌 effect 不会重新解析
+          setPlayUrl(null);
         }}
       />
 
@@ -3926,8 +4059,8 @@ export default function NeteaseMusic({ context }: AppProps) {
                         >
                           <Play size={13} fill="currentColor" /> 播放全部
                         </button>
-                        <IconButton title="收藏歌单" onClick={() => togglePlaylistLike(playlist.id)} active={liked.has(playlist.id)}>
-                          <Heart size={15} fill={liked.has(playlist.id) ? 'currentColor' : 'none'} />
+                        <IconButton title="收藏歌单" onClick={() => togglePlaylistLike(playlist.id)} active={playlistLiked.has(playlist.id)}>
+                          <Heart size={15} fill={playlistLiked.has(playlist.id) ? 'currentColor' : 'none'} />
                         </IconButton>
                         <IconButton title="更多">
                           <MoreHorizontal size={15} />
@@ -4139,7 +4272,16 @@ export default function NeteaseMusic({ context }: AppProps) {
           <div className="flex w-full items-center gap-2">
             <span style={{ fontSize: 10, color: 'var(--nm-muted)', width: 34 }}>{fmtTime(position)}</span>
             <div
+              role="slider"
+              tabIndex={0}
+              title="点击跳转 / 方向键 ±5 秒（Shift ±10 秒）"
+              aria-label="播放进度"
+              aria-valuemin={0}
+              aria-valuemax={Math.round(duration || current?.duration || 0)}
+              aria-valuenow={Math.round(position)}
+              aria-valuetext={fmtTime(position)}
               onClick={seek}
+              onKeyDown={onSeekKey}
               style={{ flex: 1, height: 3, borderRadius: 2, background: 'var(--nm-border)', cursor: 'pointer' }}
             >
               <div

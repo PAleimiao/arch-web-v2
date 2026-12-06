@@ -31,6 +31,63 @@ const JSON_HEADERS = { "content-type": "application/json;charset=utf-8" };
 const JAR_TTL_SECONDS = 60 * 60 * 6; // cookie jar 保存 6 小时
 const BILIBILI_COOKIE_DOMAINS = [".bilibili.com", "bilibili.com", ".hdslb.com"];
 
+/**
+ * GitHub Pages 静态站没有 Worker，前端会跨站调用 CF 域上的 API。
+ * 这里只允许已知站点带凭证访问，避免把 ncm_sid 变成任意站点可用的 CSRF 通道。
+ */
+function isAllowedApiOrigin(origin: string): boolean {
+  try {
+    const u = new URL(origin);
+    const host = u.hostname.toLowerCase();
+    if (u.protocol === "http:" && (host === "localhost" || host === "127.0.0.1")) {
+      return true;
+    }
+    if (u.protocol !== "https:") return false;
+    return (
+      host === "paleimiao.github.io" ||
+      host === "www.cxl--package.top" ||
+      host === "web.cxl--package.top" ||
+      host === "cxl--package.top"
+    );
+  } catch {
+    return false;
+  }
+}
+
+function apiCorsHeaders(request: Request): Record<string, string> {
+  const origin = request.headers.get("Origin") ?? "";
+  if (!origin || !isAllowedApiOrigin(origin)) return {};
+  return {
+    "access-control-allow-origin": origin,
+    "access-control-allow-credentials": "true",
+    "access-control-allow-methods": "GET,POST,OPTIONS",
+    "access-control-allow-headers": "content-type",
+    vary: "Origin",
+  };
+}
+
+function withApiCors(response: Response, request: Request, pathname: string): Response {
+  if (!pathname.startsWith("/api/")) return response;
+  const cors = apiCorsHeaders(request);
+  const headers = new Headers(response.headers);
+  for (const [key, value] of Object.entries(cors)) headers.set(key, value);
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
+/** 跨站静态站需要 SameSite=None; Secure 才能把 ncm_sid 带回 Worker */
+function ncmSessionCookie(request: Request, sid: string, url: URL): string {
+  const origin = request.headers.get("Origin") ?? "";
+  const crossSite =
+    !!origin && isAllowedApiOrigin(origin) && new URL(origin).host !== url.host;
+  const sameSite = crossSite ? "None" : "Lax";
+  const secure = crossSite || url.protocol === "https:" ? "; Secure" : "";
+  return `ncm_sid=${sid}; Path=/; Max-Age=${NCM_JAR_TTL}; SameSite=${sameSite}; HttpOnly${secure}`;
+}
+
 function decodeHtml(text: string): string {
   return text
     .replace(/&lt;/g, "<")
@@ -330,15 +387,20 @@ async function fetchAndTrack(
 // 支持 Range（音视频 seek 必需），响应体不缓冲直接透传。
 // ---------------------------------------------------------------------------
 
+const BILIBILI_MEDIA_HOSTS = [
+  "bilivideo.com",
+  "bilivideo.cn",
+  "akamaized.net",
+  "hdslb.com",
+  "bilibili.com",
+  "bilibili.cn",
+  "biliapi.net",
+  "mcbbs.net",
+];
+
 function isBilibiliMediaHost(host: string): boolean {
-  const h = host.toLowerCase();
-  return (
-    h.includes("bilivideo") ||
-    h.includes("akamaized.net") ||
-    h.includes("hdslb.com") ||
-    h.includes("bilibili.com") ||
-    h.includes("mcbbs.net")
-  );
+  const h = host.toLowerCase().replace(/:\d+$/, "");
+  return BILIBILI_MEDIA_HOSTS.some((domain) => h === domain || h.endsWith(`.${domain}`));
 }
 
 async function handleStream(request: Request): Promise<Response> {
@@ -786,7 +848,7 @@ async function writeNcmJar(sid: string, session: NcmSession): Promise<void> {
     new Response(JSON.stringify(session), {
       headers: {
         "content-type": "application/json",
-        "cache-control": `public, max-age=${NCM_JAR_TTL}`,
+        "cache-control": "private, no-store",
       },
     }),
   );
@@ -853,6 +915,12 @@ async function handleNeteaseLogin(request: Request, sid: string): Promise<Respon
       headers: { ...JSON_HEADERS, "cache-control": "no-store" },
     });
 
+  // 读接口只允许 GET，写接口只允许 POST；避免 Get 触发登出等副作用
+  const expectedMethod = path === "/like" || path === "/logout" ? "POST" : "GET";
+  if (request.method !== expectedMethod) {
+    return jsonOk({ error: "方法不允许" }, 405);
+  }
+
   try {
     if (path === "/qr/key") {
       const { json } = await ncmWeapiRequest("/login/qrcode/unikey", { type: 1 }, null);
@@ -904,6 +972,7 @@ async function handleNeteaseLogin(request: Request, sid: string): Promise<Respon
     }
 
     if (path === "/logout") {
+      if (request.method !== "POST") return jsonOk({ error: "仅支持 POST" }, 405);
       await clearNcmJar(sid);
       return jsonOk({ loggedIn: false });
     }
@@ -1054,12 +1123,11 @@ const NCM_ALLOWED = new Set([
 /** 形如 /v1/album/123 /v1/artist/456 /v1/user/detail/789 的路径 */
 function isAllowedNcmRoute(path: string): boolean {
   if (NCM_ALLOWED.has(path)) return true;
-  return /^\/v1\/(album|artist|radio\/get)\/\d+$/.test(path) ||
+  return /^\/v1\/(album|artist)\/\d+$/.test(path) ||
     /^\/v1\/user\/detail\/\d+$/.test(path) ||
     /^\/v3\/playlist\/detail$/.test(path) ||
     /^\/user\/playlist$/.test(path) ||
-    path === "/v1/radio/get" ||
-    path === "/v1/discovery/recommend/resource";
+    path === "/v1/radio/get";
 }
 
 async function handleNcmWeapi(request: Request, sid: string): Promise<Response> {
@@ -1097,7 +1165,24 @@ async function handleNcmWeapi(request: Request, sid: string): Promise<Response> 
   }
 
   try {
-    const { json } = await ncmWeapiRequest(path, payload, session);
+    const { json, setCookies } = await ncmWeapiRequest(path, payload, session);
+    // 官方业务错误码必须转成 HTTP 错误，否则前端只看 r.ok 时会把空数据当成功
+    if (Number(json.code) !== 200) {
+      const detail = String(json.message ?? json.msg ?? "");
+      return fail(`官方接口返回 code ${json.code ?? "?"}${detail ? `：${detail}` : ""}`, 502);
+    }
+    // 登录态可能被官方接口刷新，收到新 MUSIC_U / __csrf 就写回 jar
+    if (session) {
+      const refreshed = pickLoginCookies(setCookies);
+      if (refreshed?.musicU) {
+        await writeNcmJar(sid, {
+          ...session,
+          musicU: refreshed.musicU || session.musicU,
+          csrf: refreshed.csrf || session.csrf,
+          savedAt: Date.now(),
+        });
+      }
+    }
     return new Response(JSON.stringify(json), {
       headers: { ...JSON_HEADERS, "cache-control": "no-store" },
     });
@@ -1106,70 +1191,99 @@ async function handleNcmWeapi(request: Request, sid: string): Promise<Response> 
   }
 }
 
+async function routeRequest(
+  request: Request,
+  env: Env,
+  url: URL,
+): Promise<Response> {
+  // 跨站带凭证的写操作必须校验 Origin，缺失/陌生来源一律拒绝，防止 CSRF。
+  const originHeader = request.headers.get("Origin") ?? "";
+  let isSameOrigin = false;
+  try {
+    isSameOrigin = !!originHeader && new URL(originHeader).host === url.host;
+  } catch {
+    isSameOrigin = false;
+  }
+  if (
+    url.pathname.startsWith("/api/netease/") &&
+    ["POST", "PUT", "PATCH", "DELETE"].includes(request.method) &&
+    !isSameOrigin &&
+    !isAllowedApiOrigin(originHeader)
+  ) {
+    return new Response(JSON.stringify({ error: "非法请求来源" }), {
+      status: 403,
+      headers: JSON_HEADERS,
+    });
+  }
+
+  if (
+    url.pathname === PROXY_PREFIX ||
+    url.pathname.startsWith(`${PROXY_PREFIX}/`)
+  ) {
+    const { sid, isNew } = getOrCreateSid(request);
+    try {
+      const response = await handleBilibili(request, sid);
+      if (isNew) {
+        const secure = url.protocol === "https:" ? "; Secure" : "";
+        response.headers.append(
+          "set-cookie",
+          `bili_sid=${sid}; Path=/; Max-Age=31536000; SameSite=Lax; HttpOnly${secure}`,
+        );
+      }
+      return response;
+    } catch {
+      return new Response(JSON.stringify({ error: "代理请求失败" }), {
+        status: 502,
+        headers: JSON_HEADERS,
+      });
+    }
+  }
+
+  if (url.pathname === NETEASE_COMMENT_PATH) {
+    try {
+      return await handleNeteaseComment(request);
+    } catch {
+      return new Response(JSON.stringify({ error: "评论代理请求失败" }), {
+        status: 502,
+        headers: JSON_HEADERS,
+      });
+    }
+  }
+
+  if (url.pathname.startsWith(`${NCM_LOGIN_PREFIX}/`)) {
+    const { sid, isNew } = getOrCreateNcmSid(request);
+    const response = await handleNeteaseLogin(request, sid);
+    if (isNew) {
+      response.headers.append("set-cookie", ncmSessionCookie(request, sid, url));
+    }
+    return response;
+  }
+
+  if (url.pathname === NCM_WEAPI_PATH) {
+    const { sid, isNew } = getOrCreateNcmSid(request);
+    const response = await handleNcmWeapi(request, sid);
+    if (isNew) {
+      response.headers.append("set-cookie", ncmSessionCookie(request, sid, url));
+    }
+    return response;
+  }
+
+  return env.ASSETS.fetch(request);
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
 
-    if (
-      url.pathname === PROXY_PREFIX ||
-      url.pathname.startsWith(`${PROXY_PREFIX}/`)
-    ) {
-      const { sid, isNew } = getOrCreateSid(request);
-      try {
-        const response = await handleBilibili(request, sid);
-        if (isNew) {
-          response.headers.append(
-            "set-cookie",
-            `bili_sid=${sid}; Path=/; Max-Age=31536000; SameSite=Lax; HttpOnly`,
-          );
-        }
-        return response;
-      } catch {
-        return new Response(JSON.stringify({ error: "代理请求失败" }), {
-          status: 502,
-          headers: JSON_HEADERS,
-        });
-      }
+    // 跨站前端会带 content-type: application/json，需要先过预检。
+    if (url.pathname.startsWith("/api/") && request.method === "OPTIONS") {
+      return new Response(null, {
+        status: 204,
+        headers: apiCorsHeaders(request),
+      });
     }
 
-    if (url.pathname === NETEASE_COMMENT_PATH) {
-      try {
-        return await handleNeteaseComment(request);
-      } catch {
-        return new Response(JSON.stringify({ error: "评论代理请求失败" }), {
-          status: 502,
-          headers: JSON_HEADERS,
-        });
-      }
-    }
-
-    if (url.pathname.startsWith(`${NCM_LOGIN_PREFIX}/`)) {
-      const { sid, isNew } = getOrCreateNcmSid(request);
-      const response = await handleNeteaseLogin(request, sid);
-      if (isNew) {
-        // 本地 wrangler dev 是 http，不能下发 Secure，否则浏览器会丢掉 sid
-        const secure = url.protocol === "https:" ? "; Secure" : "";
-        response.headers.append(
-          "set-cookie",
-          `ncm_sid=${sid}; Path=/; Max-Age=${NCM_JAR_TTL}; SameSite=Lax; HttpOnly${secure}`,
-        );
-      }
-      return response;
-    }
-
-    if (url.pathname === NCM_WEAPI_PATH) {
-      const { sid, isNew } = getOrCreateNcmSid(request);
-      const response = await handleNcmWeapi(request, sid);
-      if (isNew) {
-        const secure = url.protocol === "https:" ? "; Secure" : "";
-        response.headers.append(
-          "set-cookie",
-          `ncm_sid=${sid}; Path=/; Max-Age=${NCM_JAR_TTL}; SameSite=Lax; HttpOnly${secure}`,
-        );
-      }
-      return response;
-    }
-
-    return env.ASSETS.fetch(request);
+    const response = await routeRequest(request, env, url);
+    return withApiCors(response, request, url.pathname);
   },
 };

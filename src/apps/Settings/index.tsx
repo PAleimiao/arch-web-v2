@@ -33,22 +33,22 @@ const WALLPAPERS = [
   {
     id: "grid",
     label: "默认网格",
-    url: `${import.meta.env.BASE_URL}/wallpapers/grid.svg`,
+    url: `${import.meta.env.BASE_URL.endsWith('/') ? import.meta.env.BASE_URL.slice(0, -1) : import.meta.env.BASE_URL}/wallpapers/grid.svg`,
   },
   {
     id: "arch",
     label: "Arch Blue",
-    url: `${import.meta.env.BASE_URL}/wallpapers/arch.svg`,
+    url: `${import.meta.env.BASE_URL.endsWith('/') ? import.meta.env.BASE_URL.slice(0, -1) : import.meta.env.BASE_URL}/wallpapers/arch.svg`,
   },
   {
     id: "dots",
     label: "暗夜点阵",
-    url: `${import.meta.env.BASE_URL}/wallpapers/dots.svg`,
+    url: `${import.meta.env.BASE_URL.endsWith('/') ? import.meta.env.BASE_URL.slice(0, -1) : import.meta.env.BASE_URL}/wallpapers/dots.svg`,
   },
   {
     id: "aurora",
     label: "极光",
-    url: `${import.meta.env.BASE_URL}/wallpapers/aurora.svg`,
+    url: `${import.meta.env.BASE_URL.endsWith('/') ? import.meta.env.BASE_URL.slice(0, -1) : import.meta.env.BASE_URL}/wallpapers/aurora.svg`,
   },
 ];
 
@@ -329,7 +329,7 @@ export default function Settings({ context }: AppProps) {
   }, [appQuery]);
 
   const DEFAULTS: DesktopSettings = {
-    wallpaper: `${import.meta.env.BASE_URL}/wallpapers/grid.svg`,
+    wallpaper: `${import.meta.env.BASE_URL.endsWith('/') ? import.meta.env.BASE_URL.slice(0, -1) : import.meta.env.BASE_URL}/wallpapers/grid.svg`,
     windowOpacity: 0.92,
     darkMode: true,
     dockSize: 56,

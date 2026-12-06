@@ -58,10 +58,30 @@ interface UserProfile {
 
 const STORAGE_KEY = "arch-web-bilibili-user";
 
+/**
+ * 与网易云客户端保持同一套 API 域判断：
+ * 同源 Worker 走 /api/*；GitHub Pages 静态站跨站调用已部署的 CF Worker。
+ * 之前 B 站写死 /api/bilibili/*，在 Pages 上会打到 Pages 自己的 404。
+ */
+const API_ORIGIN = (() => {
+  const env = (import.meta as ImportMeta & { env?: Record<string, string | undefined> }).env;
+  const configured = String(env?.PUBLIC_ARCH_WEB_API_ORIGIN ?? "").trim().replace(/\/+$/, "");
+  if (configured) return configured;
+  if (typeof window === "undefined") return "";
+  const isStaticPages =
+    window.location.hostname.endsWith(".github.io") ||
+    window.location.pathname.startsWith("/arch-web-v2/");
+  return isStaticPages ? "https://web.cxl--package.top" : "";
+})();
+
+function apiUrl(path: string): string {
+  return path.startsWith("/api/") ? `${API_ORIGIN}${path}` : path;
+}
+
 /* ----------------------------- 工具 ----------------------------- */
 
 async function fetchJson<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(path, { credentials: "include", ...init });
+  const response = await fetch(apiUrl(path), { credentials: "include", ...init });
   if (!response.ok) {
     const text = await response.text();
     let message = text || `HTTP ${response.status}`;
@@ -115,7 +135,7 @@ function danmakuColor(color?: number): string {
 function proxyImg(url?: string): string {
   const u = String(url ?? "");
   if (!/^https?:\/\//.test(u)) return u;
-  return `/api/bilibili/stream?url=${encodeURIComponent(u)}`;
+  return apiUrl(`/api/bilibili/stream?url=${encodeURIComponent(u)}`);
 }
 
 /* ----------------------------- 主组件 ----------------------------- */
@@ -427,7 +447,7 @@ export default function BilibiliApp(_: AppProps) {
       if (!raw) throw new Error("接口未返回播放地址");
 
       setPageInfo(info);
-      setVideoUrl(`/api/bilibili/stream?url=${encodeURIComponent(raw)}`);
+      setVideoUrl(apiUrl(`/api/bilibili/stream?url=${encodeURIComponent(raw)}`));
 
       // 评论：oid 是 aid 不是 cid
       if (info.aid) {

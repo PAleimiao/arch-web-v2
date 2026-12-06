@@ -14,10 +14,10 @@ import { useMediaStore } from "@/stores/useMediaStore";
 import { usePackageStore } from "@/stores/usePackageStore";
 
 const WALLPAPERS: Array<{ path: string; label: string }> = [
-  { path: `${import.meta.env.BASE_URL}/wallpapers/grid.svg`, label: "网格" },
-  { path: `${import.meta.env.BASE_URL}/wallpapers/arch.svg`, label: "Arch" },
-  { path: `${import.meta.env.BASE_URL}/wallpapers/aurora.svg`, label: "极光" },
-  { path: `${import.meta.env.BASE_URL}/wallpapers/dots.svg`, label: "圆点" },
+  { path: `${import.meta.env.BASE_URL.endsWith('/') ? import.meta.env.BASE_URL.slice(0, -1) : import.meta.env.BASE_URL}/wallpapers/grid.svg`, label: "网格" },
+  { path: `${import.meta.env.BASE_URL.endsWith('/') ? import.meta.env.BASE_URL.slice(0, -1) : import.meta.env.BASE_URL}/wallpapers/arch.svg`, label: "Arch" },
+  { path: `${import.meta.env.BASE_URL.endsWith('/') ? import.meta.env.BASE_URL.slice(0, -1) : import.meta.env.BASE_URL}/wallpapers/aurora.svg`, label: "极光" },
+  { path: `${import.meta.env.BASE_URL.endsWith('/') ? import.meta.env.BASE_URL.slice(0, -1) : import.meta.env.BASE_URL}/wallpapers/dots.svg`, label: "圆点" },
 ];
 
 const ACCENTS = [

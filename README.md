@@ -82,7 +82,7 @@
 - **浏览器** — 沙箱 iframe 内嵌浏览（受 `X-Frame-Options` 限制）
 - **音乐** — 本地音频播放，队列 / 循环模式
 - **视频** — 本地文件或在线 URL，m3u8 自动挂 hls.js
-- **在线音乐** — Meting API 搜索 / 播放
+- **在线音乐** — 网易云官方 weapi：扫码登录 / 榜单 / 搜索 / 红心 / 评论 / 桌面歌词
 - **相机** — 摄像头拍照与录像
 - **天气** — Open-Meteo 实时与 7 天预报（无需 API Key）
 
@@ -118,6 +118,7 @@ npm run dev          # 本地开发，默认 http://localhost:4321/arch-web-v2/
 npm run build        # 生产构建到 dist/
 npm run preview      # 本地预览生产构建
 npm run check        # astro check（类型 + 模板）
+npm run deploy:worker # 构建 CF 产物并部署 Worker（需要 wrangler 登录/CF 凭证）
 ```
 
 > 用 `--legacy-peer-deps` 是因为 `@astrojs/check` 与 TS 5.9 之间的 peer 范围冲突；
@@ -143,13 +144,19 @@ node scripts/create-app.mjs music-player
 | OPFS + IndexedDB                   | 纯 IndexedDB                  | 性能优先 + 兼容性兜底             |
 | 不引入任何 UI / 图表 / markdown 库 | —                             | 全部手写，**运行时零新增依赖**    |
 
-## 在线预览
+## 在线预览与部署
 
-GitHub Pages 自动部署：触发 push 到 `main` → Astro build → 部署到
-`https://PAleimiao.github.io/arch-web-v2/`。
+项目有两条部署链路，**静态站和 Worker API 必须分开理解**：
 
-首次启用：仓库 **Settings → Pages → Build and deployment → Source** 选
-**GitHub Actions**，之后每次 push 都会自动部署。
+| 目标 | 命令 / 触发 | 说明 |
+| --- | --- | --- |
+| GitHub Pages 静态站 | push `main` → `deploy.yml` | 部署到 `https://PAleimiao.github.io/arch-web-v2/`。Pages 不跑 Worker，网易云/B站的 API 会跨站调用已部署的 CF Worker（默认 `https://web.cxl--package.top`）。 |
+| Cloudflare Workers（完整功能） | `npm run deploy:worker`，或 push `main` 且配置了 `CLOUDFLARE_API_TOKEN` / `CLOUDFLARE_ACCOUNT_ID` | 先 `build:cf` 到 `dist-cf/`，再 `wrangler deploy`。Worker 同时托管静态资产和 `/api/*`，登录态 jar、评论、榜单、搜索等接口在这里。 |
+
+前端默认会自动判断：同源 Worker 就用同源 `/api/*`；GitHub Pages 子路径则回退到 CF 域。
+如需覆盖，构建时设置 `PUBLIC_ARCH_WEB_API_ORIGIN=https://你的worker域名`（不要带尾斜杠）。
+
+> 只更新 Pages、不更新 Worker，会出现「页面是新的但登录/收藏/榜单接口还是旧的或 404」。改了 `worker/index.ts` 一定要跑 `npm run deploy:worker`。
 
 ## 路线图
 
@@ -161,7 +168,7 @@ GitHub Pages 自动部署：触发 push 到 `main` → Astro build → 部署到
 - [x] 包管理（pacman 模拟）
 - [x] 扩充到 34 个应用（开发工具 / 系统监控 / 绘图 / 游戏等）
 - [ ] 应用商店（远程注册表）
-- [ ] 后端：登录、云同步、设置跨设备
+- [ ] 后端：云同步、设置跨设备（扫码登录已接官方 weapi，凭证只存 Worker 侧）
 - [ ] 终端命令扩展：`git`（模拟）、`ssh`（模拟）
 
 ## 目录结构

@@ -32,11 +32,33 @@ const DEFAULT_CONFIG: DesktopLyricsConfig = {
   y: null,
 };
 
+/** 只接受有限数；null 表示「尚未定位」 */
+function finiteOr<T extends number | null>(value: unknown, fallback: T): T {
+  return typeof value === "number" && Number.isFinite(value) ? (value as T) : fallback;
+}
+
+function clampOpacity(v: number): number {
+  return Math.max(0, Math.min(0.85, v));
+}
+
 function load(): DesktopLyricsConfig {
   if (typeof localStorage === "undefined") return DEFAULT_CONFIG;
   try {
     const raw = localStorage.getItem(KEY);
-    return raw ? { ...DEFAULT_CONFIG, ...(JSON.parse(raw) as Partial<DesktopLyricsConfig>) } : DEFAULT_CONFIG;
+    if (!raw) return DEFAULT_CONFIG;
+    // localStorage 可能被手改 / 旧版本写入脏数据，展开合并会把 NaN、字符串、
+    // 超大坐标带进渲染，进而让浮层飞到屏幕外。这里逐字段校验。
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    return {
+      enabled: typeof parsed.enabled === "boolean" ? parsed.enabled : DEFAULT_CONFIG.enabled,
+      lineCount:
+        parsed.lineCount === 1 || parsed.lineCount === 2
+          ? parsed.lineCount
+          : DEFAULT_CONFIG.lineCount,
+      bgOpacity: clampOpacity(finiteOr(parsed.bgOpacity, DEFAULT_CONFIG.bgOpacity)),
+      x: finiteOr(parsed.x, null),
+      y: finiteOr(parsed.y, null),
+    };
   } catch {
     return DEFAULT_CONFIG;
   }
@@ -75,7 +97,16 @@ export const useDesktopLyricsStore = create<DesktopLyricsState>((set, get) => ({
   title: "",
 
   patch: (p) => {
-    set(p);
+    // 写入前也过一遍校验，避免调用方传进来的脏值被持久化后下次启动再读回来
+    const clean: Partial<DesktopLyricsConfig> = {};
+    if (typeof p.enabled === "boolean") clean.enabled = p.enabled;
+    if (p.lineCount === 1 || p.lineCount === 2) clean.lineCount = p.lineCount;
+    if (typeof p.bgOpacity === "number" && Number.isFinite(p.bgOpacity)) {
+      clean.bgOpacity = clampOpacity(p.bgOpacity);
+    }
+    if (p.x === null || (typeof p.x === "number" && Number.isFinite(p.x))) clean.x = p.x;
+    if (p.y === null || (typeof p.y === "number" && Number.isFinite(p.y))) clean.y = p.y;
+    set(clean);
     const s = get();
     persist({
       enabled: s.enabled,

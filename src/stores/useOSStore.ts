@@ -59,7 +59,7 @@ const SETTINGS_KEY = "arch-web-os:settings";
 
 function loadSettings(): DesktopSettings {
   const fallback: DesktopSettings = {
-    wallpaper: `${import.meta.env.BASE_URL}/wallpapers/grid.svg`,
+    wallpaper: `${import.meta.env.BASE_URL.endsWith('/') ? import.meta.env.BASE_URL.slice(0, -1) : import.meta.env.BASE_URL}/wallpapers/grid.svg`,
     windowOpacity: 0.92,
     darkMode: true,
     dockSize: 56,
